@@ -241,11 +241,20 @@ async function doSync({ auto }) {
 
 async function extractFromErp() {
   const tab = await chrome.tabs.create({ url: ERP_URL, active: false });
+  // Google sign-in may open a popup window from the ERP tab: keep track of it to clean up.
+  const popups = [];
+  const onCreated = (t) => { if (t.openerTabId === tab.id) popups.push(t.id); };
+  chrome.tabs.onCreated.addListener(onCreated);
+  const notLoggedIn = new UserError('Not signed in to USTH ERP and automatic Google sign-in did not complete (several Google accounts or extra verification). Click "Sign in to ERP"; it will sync automatically afterwards.', 'erp');
   try {
     await waitForLoad(tab.id, 30000);
-    const t = await chrome.tabs.get(tab.id);
-    const notLoggedIn = new UserError('Not signed in to USTH ERP (or the session expired). Click "Sign in to ERP"; it will sync automatically afterwards.', 'erp');
-    if (!t.url || !t.url.startsWith(ERP_URL)) { await setCfg({ erpSignedIn: false }); throw notLoggedIn; }
+    // Only try the automatic Google sign-in when ERP clearly reports a signed-out state.
+    if ((await erpState(tab.id, 10000)) === false) {
+      if (!(await tryAutoLogin(tab.id, popups))) { await setCfg({ erpSignedIn: false }); throw notLoggedIn; }
+      await chrome.tabs.update(tab.id, { url: ERP_URL });
+      await sleep(500);
+      await waitForLoad(tab.id, 30000);
+    }
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', files: ['extractor.js'] });
 
     let last = null;
@@ -262,8 +271,88 @@ async function extractFromErp() {
     }
     throw new Error((last && last.message) || 'Could not read the timetable from ERP.');
   } finally {
-    chrome.tabs.remove(tab.id).catch(() => {});
+    chrome.tabs.onCreated.removeListener(onCreated);
+    chrome.tabs.remove([tab.id, ...popups]).catch(() => {});
   }
+}
+
+const ERP_ORIGIN = 'https://erp.usth.edu.vn/';
+
+// true = signed in, false = signed out, null = could not tell within the timeout.
+async function erpState(tabId, timeout) {
+  const until = Date.now() + timeout;
+  while (Date.now() < until) {
+    const t = await chrome.tabs.get(tabId);
+    if (t.url && t.url.startsWith(ERP_ORIGIN)) {
+      const [{ result } = {}] = await chrome.scripting
+        .executeScript({ target: { tabId }, world: 'MAIN', func: erpLoginState })
+        .catch(() => [{}]);
+      if (result === true || result === false) return result;
+      if (!t.url.startsWith(ERP_URL)) return false; // redirected to a login page
+    } else if (t.url) {
+      return false; // sent off to Google or elsewhere
+    }
+    await sleep(1000);
+  }
+  return null;
+}
+
+// Click the ERP "Sign in with Google" button and wait for Google to bring the tab back signed in.
+// Works silently when Chrome has exactly one Google session that already approved ERP.
+async function tryAutoLogin(tabId, popups = []) {
+  let clicked = false;
+  for (let i = 0; i < 5 && !clicked; i++) {
+    const t = await chrome.tabs.get(tabId);
+    if (!t.url || !t.url.startsWith(ERP_ORIGIN)) break; // already on Google: just wait below
+    const [{ result } = {}] = await chrome.scripting
+      .executeScript({ target: { tabId }, world: 'MAIN', func: clickGoogleSignIn })
+      .catch(() => [{}]);
+    clicked = result === true;
+    if (!clicked) await sleep(1000);
+  }
+  const until = Date.now() + 30000;
+  let picks = 0;
+  while (Date.now() < until) {
+    await sleep(1500);
+    // Google account chooser (in the ERP tab or a sign-in popup): pick the @usth.edu.vn account.
+    for (const id of [tabId, ...popups]) {
+      const p = await chrome.tabs.get(id).catch(() => null);
+      if (picks < 3 && p && p.url && p.url.startsWith('https://accounts.google.com/')) {
+        const [{ result } = {}] = await chrome.scripting
+          .executeScript({ target: { tabId: id }, func: pickUsthAccount })
+          .catch(() => [{}]);
+        if (result) picks++;
+      }
+    }
+    const t = await chrome.tabs.get(tabId);
+    if (t.url && t.url.startsWith(ERP_ORIGIN)) {
+      const [{ result } = {}] = await chrome.scripting
+        .executeScript({ target: { tabId }, world: 'MAIN', func: erpLoginState })
+        .catch(() => [{}]);
+      if (result === true) return true;
+    }
+  }
+  return false;
+}
+
+// Runs on the Google account chooser: click the USTH school account if it is listed.
+function pickUsthAccount() {
+  const el = document.querySelector('[data-identifier$="@usth.edu.vn" i], [data-email$="@usth.edu.vn" i]');
+  if (!el) return false;
+  el.click();
+  return true;
+}
+
+// Runs in the ERP page: find and click the Google sign-in button. Returns true if clicked.
+function clickGoogleSignIn() {
+  const els = [...document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]')];
+  const label = (e) => [e.innerText, e.value, e.getAttribute('aria-label'), e.getAttribute('title')].join(' ');
+  const btn =
+    els.find((e) => /google/i.test(label(e)) || /accounts\.google\.com/i.test(e.href || '')) ||
+    els.find((e) => e.querySelector('img[alt*="google" i], img[src*="google" i], svg[aria-label*="google" i]'));
+  if (!btn) return false;
+  btn.click();
+  return true;
 }
 
 function waitForLoad(tabId, timeout) {

@@ -8,6 +8,7 @@ This Chrome extension copies your own USTH ERP timetable and exam schedule into 
 - **USTH ERP timetable**: read from https://erp.usth.edu.vn using the ERP session already signed in in your browser (course names, class codes, dates, times, rooms, lecturer names, notes). The extension never sees or stores your ERP password.
 - **Google Calendar**: with your permission (scope `calendar.app.created`), the extension creates one calendar named "USTH TKB" and adds, updates or removes events in that calendar only. It cannot read or change any of your other calendars.
 - **Your Google account email**: shown in the extension popup so you know which account is used.
+- **Automatic ERP sign-in**: when your ERP session has expired, the extension clicks the ERP "Sign in with Google" button and, if Google shows an account chooser, selects your `@usth.edu.vn` account. It never reads, types or stores any password.
 
 ## Where data goes
 - Timetable data is sent only to the Google Calendar API (`googleapis.com`), into your own calendar.
