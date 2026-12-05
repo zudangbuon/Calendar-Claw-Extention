@@ -36,7 +36,7 @@ window.__extractUsthTkb = async function () {
     return { ok: false, error: 'NOT_LOGGED_IN', message: 'Not signed in to USTH ERP.' };
   }
 
-  var data = { sessions: {}, classes: {} };
+  var data = { sessions: {}, classes: {}, debug: {} };
   var semesters = {};
 
   function isSession(o) {
@@ -162,11 +162,12 @@ window.__extractUsthTkb = async function () {
       list.find(function (s) { return s.startDate > 0 && s.startDate <= now && (s.endDate <= 0 || now <= s.endDate); }) || null;
   }
 
-  async function fetchSemester(code) {
+  // fromOverride: start earlier than the semester itself (some classes of the next semester begin early).
+  async function fetchSemester(code, fromOverride) {
     var s = semesters[code];
     if (!s || !(s.startDate > 0)) throw new Error('Semester ' + code + ' has no start date.');
     var fn = findRangeFetcher();
-    var from = s.startDate, to = (s.endDate > 0 ? s.endDate : s.startDate + 26 * 7 * DAY) + EXAM_EXTRA;
+    var from = Math.min(s.startDate, fromOverride || Infinity), to = (s.endDate > 0 ? s.endDate : s.startDate + 26 * 7 * DAY) + EXAM_EXTRA;
     var startWeek = Number(s.startWeek) || 0, lastWeek = startWeek + Math.floor((to - from) / (7 * DAY));
     var weeks = [];
     for (var w = startWeek; w <= lastWeek; w++) weeks.push(w);
@@ -174,6 +175,10 @@ window.__extractUsthTkb = async function () {
     var list = Array.isArray(res) ? res : (res && (res.data || res.items)) || [];
     var added = 0;
     list.forEach(function (c) { if (c && typeof c === 'object') added += harvestClass(c); });
+    // Summary per class, for troubleshooting (returned as result.debug).
+    data.debug[code] = list.filter(function (c) { return c && typeof c === 'object'; }).map(function (c) {
+      return { name: c.courseName, classId: c.classId, calendars: ((c._calendars && c._calendars.length ? c._calendars : c.calendars) || []).length, calendarInfo: (c.calendarInfo || '').slice(0, 80) };
+    });
     return { classes: list.length, added: added };
   }
 
@@ -220,36 +225,67 @@ window.__extractUsthTkb = async function () {
     };
   }
 
+  // Every semester that starts after the given one (semester 2, summer term...), earliest first.
+  function upcomingSemesters(list, cur) {
+    return list
+      .filter(function (s) { return s !== cur && s.startDate > cur.startDate; })
+      .sort(function (a, b) { return a.startDate - b.startDate; });
+  }
+
+  function semWindow(sem, earliest) {
+    return {
+      from: Math.min(sem.startDate, earliest) - 7 * DAY,
+      to: sem.endDate > 0 ? sem.endDate + EXAM_EXTRA : sem.startDate + 26 * 7 * DAY + EXAM_EXTRA
+    };
+  }
+
   try {
     var semList = await loadSemesters();
     var currentSem = pickCurrentSemester(semList || []);
     if (!currentSem) throw new Error('Cannot determine the current semester.');
+    var codeOf = function (sem) { return String(sem.semester || sem.id); };
 
-    await fetchSemester(String(currentSem.semester || currentSem.id));
+    // Current semester (required) + every upcoming semester ERP already knows about (optional).
+    var sems = [currentSem];
+    await fetchSemester(codeOf(currentSem));
+    var upcoming = [];
+    for (var sem of upcomingSemesters(semList || [], currentSem)) {
+      var info;
+      // Classes of a later semester can start before its official start date, so ask from the current semester's start.
+      try { info = await fetchSemester(codeOf(sem), currentSem.startDate); if (info.classes) sems.push(sem); }
+      catch (e) { info = { error: (e && e.message) || String(e) }; } // not scheduled yet
+      info.code = codeOf(sem);
+      upcoming.push(info);
+    }
     harvestStore();
+
+    var byCode = {};
+    sems.forEach(function (sem) { byCode[codeOf(sem)] = semWindow(sem, currentSem.startDate); });
 
     var hasRealSchedule = {};
     Object.keys(data.sessions).forEach(function (k) { var s = data.sessions[k]; if (!s.expanded) hasRealSchedule[s.classId] = true; });
 
-    var semCode = String(currentSem.semester || currentSem.id);
-    var endLimit = currentSem.endDate > 0 ? currentSem.endDate + EXAM_EXTRA : Infinity;
     var rawEvents = Object.keys(data.sessions).filter(function (k) {
       var s = data.sessions[k];
       var c = s._class || data.classes[s.classId];
-      if (c && c.semester && String(c.semester) !== semCode) return false; // class from another semester
-      var inSem = s.date >= currentSem.startDate - 7 * DAY && s.date <= endLimit;
+      var code = c && c.semester ? String(c.semester) : codeOf(currentSem);
+      var win = byCode[code];
+      if (!win) return false; // class from a semester we do not sync
+      var inSem = s.date >= win.from && s.date <= win.to;
       return inSem && !(s.expanded && hasRealSchedule[s.classId]);
     }).map(function (k) {
       try { return buildEvent(data.sessions[k]); } catch (e) { return null; }
     }).filter(Boolean).sort(function (a, b) { return a.start < b.start ? -1 : 1; });
 
-    var from = currentSem.startDate - 7 * DAY;
-    var to = currentSem.endDate > 0 ? endLimit + DAY : (rawEvents.length ? Date.parse(rawEvents[rawEvents.length - 1].end) + DAY : from + 180 * DAY);
+    var from = Math.min.apply(null, sems.map(function (sem) { return byCode[codeOf(sem)].from; }));
+    var to = Math.max.apply(null, sems.map(function (sem) { return byCode[codeOf(sem)].to; })) + DAY;
 
     return {
       ok: true,
       semester: currentSem,
-      semesterCode: currentSem.semester || currentSem.id,
+      semesterCode: sems.map(codeOf).join(' + '),
+      upcoming: upcoming,
+      debug: data.debug,
       from: new Date(from).toISOString(),
       to: new Date(to).toISOString(),
       events: rawEvents

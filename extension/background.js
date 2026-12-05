@@ -216,10 +216,24 @@ async function doSync({ auto }) {
   await setBadge('...', '#57606a');
   try {
     token = await getToken(!auto);
-    const data = await extractFromErp();
+    let data = await extractFromErp();
+    // Keep a small summary of what ERP returned, for the popup's "Copy diagnostics" link.
+    await setCfg({ lastDiag: {
+      at: new Date().toISOString(), version: chrome.runtime.getManifest().version,
+      semesters: data.semesterCode, upcoming: data.upcoming, events: data.events.length,
+      eventsAfter: data.events.filter((e) => e.start >= new Date().toISOString()).length,
+      classes: data.debug,
+    } });
     if (!data.events.length) throw new UserError('ERP returned no sessions.', 'erp');
     if (auto && cfg.lastCount && data.events.length < cfg.lastCount * 0.6) {
-      throw new UserError(`Only ${data.events.length} sessions found this time (last time: ${cfg.lastCount}), so auto sync was skipped to avoid deleting events by mistake. If this is correct, open the extension and click "Sync now".`, 'popup');
+      // Big drop: ask ERP again. Only trust it if a second read returns exactly the same sessions.
+      await sleep(30000);
+      const again = await extractFromErp();
+      const key = (d) => d.events.map((e) => e.uid + e.start + e.end).sort().join('|');
+      if (key(again) !== key(data)) {
+        throw new Error(`ERP returned an unusually short timetable (${data.events.length} vs ${cfg.lastCount} last time) and a second read did not match; the calendar was left unchanged and will be retried.`);
+      }
+      data = again;
     }
     const res = await pushToCalendar(cfg, data);
     const result = { ok: true, at: Date.now(), semester: data.semesterCode, ...res };
@@ -452,7 +466,9 @@ async function pushToCalendar(cfg, data) {
 
   // Delete sessions no longer on ERP (cancelled/moved) and duplicates
   Object.keys(existing).forEach((uid) => {
-    if (!seen[uid]) tasks.push(() => api('DELETE', `${base}/${existing[uid].id}`).then(() => deleted++));
+    // Never delete sessions that already happened: keeps past semesters when ERP stops returning them.
+    const past = Date.parse(existing[uid].start.dateTime) < Date.now();
+    if (!seen[uid] && !past) tasks.push(() => api('DELETE', `${base}/${existing[uid].id}`).then(() => deleted++));
   });
   dupes.forEach((ev) => tasks.push(() => api('DELETE', `${base}/${ev.id}`)));
 

@@ -93,4 +93,12 @@ $('erp').onclick = async () => {
   chrome.tabs.update(tab.id, { active: true });
 };
 
+$('diag').onclick = async (e) => {
+  e.preventDefault();
+  const { lastDiag } = await chrome.storage.local.get({ lastDiag: null });
+  if (!lastDiag) { $('diag').textContent = 'Click "Sync now" first'; return; }
+  await navigator.clipboard.writeText(JSON.stringify(lastDiag));
+  $('diag').textContent = 'Copied - paste it to the developer';
+};
+
 refresh();
